@@ -14,6 +14,7 @@ dependencies = []
 
 [project.optional-dependencies]
 hermes = ["hermes-agent"]
+identity = ["cryptography>=43", "mcp>=1.12,<2"]
 dev = ["pytest"]
 
 [project.entry-points."hermes.memory_providers"]

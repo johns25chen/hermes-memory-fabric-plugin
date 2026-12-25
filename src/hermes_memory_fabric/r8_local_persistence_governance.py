@@ -212,9 +212,12 @@ class GovernedSnapshotStore:
         project: str | None, namespace: str | None, target: str, payload: Mapping[str, Any],
         mutate: Callable[[dict[str, Any], str, Mapping[str, Any]], T],
     ) -> tuple[T, MutationReceipt]:
+        envelope = _parse_decision(decision)
+        signed = set(envelope) == {"decision", "signature"}
+        binding = dict(operation=operation, project=project, namespace=namespace,
+                       target=target, payload=payload)
         parsed = self._validate_static_decision(
-            decision, operation=operation, project=project, namespace=namespace,
-            target=target, payload=payload,
+            envelope["decision"] if signed else envelope, **binding
         )
         directory_fd: int | None = None
         lock_fd: int | None = None
@@ -256,6 +259,21 @@ class GovernedSnapshotStore:
                     time.sleep(min(LOCK_RETRY_SECONDS, remaining))
             self._assert_storage_identity(directory_fd, storage_identity)
             self._validate_open_regular_file(directory_fd, LOCK_FILE, lock_fd)
+            # Enforce the store's own policy, including calls from the legacy CLI.
+            # A signed store must never downgrade if the public policy disappears.
+            try:
+                os.stat("authority.json", dir_fd=directory_fd, follow_symlinks=False)
+                enrolled = True
+            except FileNotFoundError:
+                enrolled = self.storage_root.name.casefold().endswith(".signed")
+            if signed != enrolled:
+                raise GovernanceError("BLOCK_OPERATOR_SIGNATURE_REQUIRED")
+            if enrolled:
+                from .operator_identity import verify_decision
+
+                # Recheck time after waiting for the transaction lock.
+                parsed = self._validate_static_decision(parsed, **binding)
+                verify_decision(directory_fd, parsed, envelope["signature"], payload)
             before = self._read_snapshot_at(directory_fd)
             if parsed["decision_id"] in before["consumed_decision_ids"]:
                 raise GovernanceError("BLOCK_DECISION_REPLAY")
@@ -308,7 +326,7 @@ class GovernedSnapshotStore:
                 previous_sequence=before["sequence"], committed_sequence=working["sequence"],
                 previous_snapshot_sha256=previous_digest,
                 committed_snapshot_sha256=working["snapshot_sha256"],
-                operator_identity_authenticated=False, decision_schema_validated=True,
+                operator_identity_authenticated=enrolled, decision_schema_validated=True,
                 decision_scope_bound=True, decision_replay_protected=True,
                 commit_status="COMMITTED",
             )

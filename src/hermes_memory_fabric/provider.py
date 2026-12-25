@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from typing import Any, Iterable, Mapping
+import os
 import re
 import uuid
 
@@ -27,7 +28,12 @@ from .memory_active_context_composer import (
     summarize_active_context_packet,
     validate_active_context_packet,
 )
-from .provider_federation_boundary import admit_candidate_batch, canonical_payload_digest
+from .provider_federation_boundary import (
+    _valid_descriptor,
+    _valid_provider_id,
+    admit_candidate_batch,
+    canonical_payload_digest,
+)
 
 
 PROVIDER_RUNTIME_INTEGRATION_POLICY = {
@@ -81,7 +87,9 @@ class MemoryFabricProvider(MemoryProvider):
     ) -> None:
         self.session_id = ""
         self.hermes_home = ""
-        self.initialized_kwargs: dict[str, Any] = {}
+        # Only a host-controlled profile path may opt into authenticated recall.
+        self._profile = os.environ.get("HERMES_MEMORY_FABRIC_PROFILE")
+        self._local_primary = False
         config = dict(runtime_config) if isinstance(runtime_config, Mapping) else {}
         config.update(runtime_config_overrides)
         self.runtime_config = _normalize_provider_runtime_config(config)
@@ -92,14 +100,21 @@ class MemoryFabricProvider(MemoryProvider):
         return True
 
     def initialize(self, session_id: str, **kwargs: Any) -> None:
+        self._local_primary = False
+        if self.session_id and session_id != self.session_id:
+            self.clear_runtime_memory_candidates()
         self.session_id = session_id
-        self.hermes_home = str(kwargs.get("hermes_home", ""))
-        self.initialized_kwargs = deepcopy(dict(kwargs))
+        home = kwargs.get("hermes_home")
+        self.hermes_home = os.fspath(home) if isinstance(home, (str, os.PathLike)) else ""
+        # Host kwargs may contain credentials and live objects. Keep only named settings.
         runtime_overrides = _extract_provider_runtime_config(kwargs)
         if runtime_overrides:
             self.runtime_config = _normalize_provider_runtime_config(
                 {**self.runtime_config, **runtime_overrides}
             )
+        self._local_primary = (
+            kwargs.get("platform") == "cli" and kwargs.get("agent_context") == "primary"
+        )
 
     def system_prompt_block(self) -> str:
         return (
@@ -220,6 +235,15 @@ class MemoryFabricProvider(MemoryProvider):
 
     def prefetch(self, query: str, *, session_id: str = "") -> str:
         try:
+            if session_id and self.session_id and session_id != self.session_id:
+                return ""
+            if self._profile is not None:
+                if (not self._profile or not self._local_primary or not self.session_id
+                        or session_id != self.session_id):
+                    return ""
+                from .local_recall import recall
+
+                return recall(self._profile, query, expected_client="hermes")
             candidates = self._prefetch_memory_candidates_snapshot()
             if not candidates:
                 return ""
@@ -285,7 +309,19 @@ class MemoryFabricProvider(MemoryProvider):
         raise NotImplementedError("Memory Fabric provider exposes no tools in v0.1.")
 
     def shutdown(self) -> None:
-        return None
+        self.session_id = ""
+        self._local_primary = False
+        self.clear_runtime_memory_candidates()
+
+    def on_session_switch(
+        self, new_session_id: str, *, parent_session_id: str = "",
+        reset: bool = False, **kwargs: Any,
+    ) -> None:
+        if kwargs.get("platform", "cli") != "cli" or kwargs.get("agent_context", "primary") != "primary":
+            self._local_primary = False
+        if new_session_id != self.session_id or reset:
+            self.clear_runtime_memory_candidates()
+        self.session_id = new_session_id
 
     def get_config_schema(self) -> list[dict[str, Any]]:
         return []
@@ -409,10 +445,10 @@ def _extract_provider_runtime_config(values: Mapping[str, Any]) -> dict[str, Any
         nested = values.get(nested_key)
         if isinstance(nested, Mapping):
             extracted.update(
-                {field: deepcopy(nested[field]) for field in PROVIDER_RUNTIME_CONFIG_FIELDS if field in nested}
+                {field: nested[field] for field in PROVIDER_RUNTIME_CONFIG_FIELDS if field in nested}
             )
     extracted.update(
-        {field: deepcopy(values[field]) for field in PROVIDER_RUNTIME_CONFIG_FIELDS if field in values}
+        {field: values[field] for field in PROVIDER_RUNTIME_CONFIG_FIELDS if field in values}
     )
     return extracted
 
@@ -420,7 +456,7 @@ def _extract_provider_runtime_config(values: Mapping[str, Any]) -> dict[str, Any
 def _normalize_provider_runtime_config(values: Mapping[str, Any] | None) -> dict[str, Any]:
     raw = dict(DEFAULT_PROVIDER_RUNTIME_CONFIG)
     if isinstance(values, Mapping):
-        raw.update({field: deepcopy(values[field]) for field in PROVIDER_RUNTIME_CONFIG_FIELDS if field in values})
+        raw.update({field: values[field] for field in PROVIDER_RUNTIME_CONFIG_FIELDS if field in values})
     return {
         "project_scope": _optional_text(raw.get("project_scope")),
         "agent_scope": _optional_text(raw.get("agent_scope")),
@@ -452,34 +488,55 @@ def _normalize_provider_runtime_config(values: Mapping[str, Any] | None) -> dict
                 DEFAULT_PROVIDER_RUNTIME_CONFIG["candidate_jsonl_ignore_invalid_lines"],
             )
         ),
-        "admission_scope": _optional_mapping(raw.get("admission_scope")),
-        "provider_registry_snapshot": _optional_mapping(raw.get("provider_registry_snapshot")),
-        "runtime_candidate_source": _optional_mapping(raw.get("runtime_candidate_source")),
-        "candidate_jsonl_source": _optional_mapping(raw.get("candidate_jsonl_source")),
-        "direct_candidate_source": _optional_mapping(raw.get("direct_candidate_source")),
+        "admission_scope": _string_record(raw.get("admission_scope"), {"project", "workspace", "namespace"}),
+        "provider_registry_snapshot": _registry_snapshot(raw.get("provider_registry_snapshot")),
+        "runtime_candidate_source": _source_record(raw.get("runtime_candidate_source")),
+        "candidate_jsonl_source": _source_record(raw.get("candidate_jsonl_source")),
+        "direct_candidate_source": _source_record(raw.get("direct_candidate_source")),
     }
 
 
 def _optional_list(value: Any) -> list[Any] | None:
     if value is None:
         return None
-    if isinstance(value, (str, bytes, bytearray)):
-        return [str(value)]
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, (bytes, bytearray, Mapping)):
+        raise ValueError("invalid_text_list")
     try:
-        return deepcopy(list(value))
+        items = list(value)
     except TypeError:
-        return [deepcopy(value)]
+        raise ValueError("invalid_text_list") from None
+    if not all(type(item) is str for item in items):
+        raise ValueError("invalid_text_list")
+    return items
 
 
 def _optional_text(value: Any) -> str | None:
     if value is None:
         return None
+    if not isinstance(value, (str, os.PathLike)):
+        raise ValueError("invalid_text_setting")
     text = str(value).strip()
     return text or None
 
 
-def _optional_mapping(value: Any) -> dict[str, Any] | None:
-    return deepcopy(dict(value)) if isinstance(value, Mapping) else None
+def _string_record(value: Any, fields: set[str]) -> dict[str, str] | None:
+    if not isinstance(value, Mapping) or set(value) != fields:
+        return None
+    return dict(value) if all(type(v) is str for v in value.values()) else None
+
+
+def _source_record(value: Any) -> dict[str, str] | None:
+    return _string_record(value, {"provider_id", "source_class", "source_instance"})
+
+
+def _registry_snapshot(value: Any) -> dict[str, Any] | None:
+    if not isinstance(value, Mapping):
+        return None
+    if not all(_valid_provider_id(k) and _valid_descriptor(v) for k, v in value.items()):
+        return None
+    return deepcopy(dict(value))
 
 
 def _copy_runtime_memory_candidates(candidates: Iterable[Mapping[str, Any]] | None) -> list[dict[str, Any]]:
