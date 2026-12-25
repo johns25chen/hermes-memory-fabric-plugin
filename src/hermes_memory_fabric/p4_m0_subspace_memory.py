@@ -30,7 +30,7 @@ VALID_LIFECYCLE_STATES = ("active", "stale", "archived")
 _PROPOSALS_FILE = "proposals.jsonl"
 _MEMORIES_FILE = "memories.jsonl"
 _AUDIT_FILE = "audit.jsonl"
-_TOKEN_RE = re.compile(r"[A-Za-z0-9_]+")
+_TOKEN_RE = re.compile(r"\w+")  # Local recall also accepts non-ASCII keywords.
 
 
 @dataclass(frozen=True)

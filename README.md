@@ -36,6 +36,13 @@ PYTHON=/Users/han/.hermes/hermes-agent/.venv/bin/python bash scripts/smoke_memor
 See [docs/HERMES_INTEGRATION.md](docs/HERMES_INTEGRATION.md) for the loader
 details, optional real chat smoke, and rollback instructions.
 
+## Optional local memory authentication
+
+[Local memory authentication](docs/LOCAL_IDENTITY.md) describes the request
+flow, credentials and trust boundary for a new single-user store. Hermes,
+Codex and OpenClaw can read approved context with separate certificates.
+The operator signs changes separately. Existing stores are left in place.
+
 ## Shared Skill Fabric
 
 This repository includes a governed Skill Fabric for storing one canonical copy
